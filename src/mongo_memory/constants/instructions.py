@@ -15,6 +15,7 @@ instructions = """
 🛠️ Available operations:
 - create_entities, get_entity, update_entity, delete_entity, find_entities
 - create_relationship, get_relationships, delete_relationship
+- get_subgraph (bounded related context; inspect truncated and requested_depth)
 - get_memory_structure, get_usage_guide
 
 💡 Each operation includes hints to remind you about best practices.

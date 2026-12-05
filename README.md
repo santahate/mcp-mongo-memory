@@ -151,7 +151,8 @@ The server provides the following operations for AI agents:
 
 **Relationship Management:**
 * `create_relationship` - Create relationships between entities
-* `get_relationships` - Retrieve up to 100 relationships (MCP accepts only `limit`, no filtering or cursor)
+* `get_relationships` - Filter direct edges by entity, direction and stored type; paginate in stable `_id` order (1–100 per page, default 10)
+* `get_subgraph` - Bounded related context: BFS nodes and induced edges, with depth/size limits and explicit completeness metadata
 * `delete_relationship` - Remove specific relationships
 
 **Memory Structure:**
@@ -181,9 +182,40 @@ regardless of its properties.
 
 Entity deletion/renaming does **not** cascade to relationships. Remove incident
 edges first while both endpoints exist; otherwise dangling edges remain, and
-`delete_relationship` rejects missing endpoints. The bounded MCP relationship
-listing cannot guarantee complete cleanup when more relationships exist than
-were returned.
+`delete_relationship` rejects missing endpoints. Exhaust all filtered relationship
+pages before deleting the entity; this is not atomic against concurrent writers.
+Do not treat a truncated subgraph as a complete cleanup inventory.
+
+### Related graph context
+
+```python
+# Direct dependencies; next_cursor continues the SAME filters.
+page = get_relationships(entity="OrderService", direction="outgoing", limit=50)
+next_page = get_relationships(entity="OrderService", direction="outgoing", limit=50,
+                              cursor=page["page_info"]["next_cursor"])  # only when has_next is true
+
+# Entity, dependencies, decisions and constraints together.
+context = get_subgraph(name="OrderService", depth=2, direction="both",
+                       max_nodes=50, max_edges=100)
+```
+
+`get_relationships(limit=10)` remains supported. `relationship_type` filters the
+stored type without `:key=value`; `total_count` counts all filtered edges before
+the cursor. The cursor is opaque and bound to the original filters; page size can
+change. Neither pagination nor BFS provides a snapshot under concurrent writes.
+
+`get_subgraph` accepts depth 0–5 (default 2), max_nodes 1–200 (default 50, root
+included), max_edges 1–1000 (default 100), and optional `relationship_types` (None:
+all; []: none). Direction applies at every hop; edge direction is never rewritten.
+It returns `nodes`, `edges`, `depth_reached`, `requested_depth`, `truncated`,
+`truncation_reasons`, and `missing_entities`. Depth zero returns only the root.
+Discovery paths have priority, followed by matching cross/back edges between
+selected nodes while budget allows. Each level reads at most max_edges+1 candidate
+edges; overflow stops expansion. Unselected entity payloads are not fetched.
+`truncated=false` means complete **within the requested scope**, not the whole
+connected graph; exact equality with a limit alone does not imply truncation.
+Missing root is an error; dangling endpoints are reported without fabricated nodes.
+Results are bounded and deterministic on an unchanged graph, not relevance-ranked.
 
 ## Development
 

@@ -1,10 +1,15 @@
 """MongoDB connector for agent memory operations."""
 
+import base64
+import binascii
 from datetime import UTC, datetime
+import hashlib
+import json
 import os
 from types import TracebackType
 from typing import Any
 
+from bson import ObjectId, json_util
 from pymongo import MongoClient
 from pymongo.collection import Collection
 from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError
@@ -12,6 +17,7 @@ from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError
 from .response_utils import create_error_response, create_success_response
 
 DUPLICATE_KEY_CODE = 11000
+MAX_CURSOR_LENGTH = 2048
 
 
 class MongoConnector:
@@ -364,6 +370,9 @@ class MongoConnector:
         collection.create_index([('from_entity', 1)])
         collection.create_index([('to_entity', 1)])
         collection.create_index([('type', 1)])
+        # Keyset reads use endpoint equality plus _id order (both branches for direction=both).
+        collection.create_index([('from_entity', 1), ('_id', 1)])
+        collection.create_index([('to_entity', 1), ('_id', 1)])
         # Create compound unique index
         collection.create_index(
             [('from_entity', 1), ('to_entity', 1), ('type', 1)],
@@ -572,90 +581,194 @@ class MongoConnector:
             count=len(entities),
         )
 
-    def get_relationships(
+    @staticmethod
+    def _incident_filter(names: list[str], direction: str) -> dict[str, Any]:
+        """Match an entire frontier with one indexed query, including self-loops once."""
+        outgoing = {'from_entity': {'$in': names}}
+        incoming = {'to_entity': {'$in': names}}
+        return outgoing if direction == 'outgoing' else incoming if direction == 'incoming' else {'$or': [outgoing, incoming]}
+
+    @staticmethod
+    def _decode_relationship_cursor(cursor: str, fingerprint: str) -> ObjectId:
+        """Validate a bounded, filter-bound continuation token before querying MongoDB."""
+        if not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_CURSOR_LENGTH:
+            msg = 'Invalid cursor length or type'
+            raise ValueError(msg)
+        token = json.loads(base64.b64decode(cursor, altchars=b'-_', validate=True))
+        if (not isinstance(token, dict) or type(token.get('version')) is not int
+                or token['version'] != 1 or token.get('filter') != fingerprint):
+            msg = 'Cursor does not match these filters'
+            raise ValueError(msg)
+        if not isinstance(token.get('after'), str) or not ObjectId.is_valid(token['after']):
+            msg = 'Invalid cursor position'
+            raise ValueError(msg)
+        return ObjectId(token['after'])
+
+    def get_relationships(  # noqa: C901, PLR0911, PLR0912, PLR0913 -- explicit validation at the API boundary
         self,
         query: dict[str, Any] | None = None,
         limit: int = 10,
+        *,
+        entity: str | None = None,
+        direction: str = 'both',
+        relationship_type: str | None = None,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Get relationships matching the query criteria.
+        """Read an _id-ordered page; preserve the existing Python query/limit arguments.
 
-        Args:
-            query (Optional[Dict]): MongoDB query dictionary for filtering relationships.
-                Example: {"type": "imports"} - finds all import relationships
-                Example: {"from_entity": "main_module"} - finds all relationships from main_module
-                Default: None (returns all relationships)
-
-            limit (int): Maximum number of relationships to return.
-                Must be between 1 and 100.
-                Default: 10
-
-        Returns:
-            dict: Relationships, total_count and informational page_info.
-                No cursor argument is implemented yet.
+        total_count ignores the cursor. Cursors are bound to the original filters,
+        but page size may change. Concurrent writes are not a snapshot.
         """
+        empty = {'relationships': [], 'total_count': 0, 'page_info': {'has_next': False, 'next_cursor': None}}
         if type(limit) is not int or not 1 <= limit <= self.MAX_RELATIONSHIPS_LIMIT:
-            return create_error_response(
-                'Invalid limit value',
-                f'Limit must be between 1 and {self.MAX_RELATIONSHIPS_LIMIT}, got {limit}',
-                f'Use a value between 1 and {self.MAX_RELATIONSHIPS_LIMIT}',
-                relationships=[],
-                total_count=0,
-                page_info={'has_next': False, 'next_cursor': None},
-            )
-
+            return create_error_response('Invalid limit value', 'Limit must be an integer between 1 and 100', **empty)
         if query is not None and not isinstance(query, dict):
-            return create_error_response(
-                'Invalid query type',
-                f'Query must be a dictionary, got {type(query).__name__}',
-                'Provide a dictionary with search criteria or None for all relationships',
-                relationships=[],
-                total_count=0,
-                page_info={'has_next': False, 'next_cursor': None},
-            )
-
-        # Check configuration first
+            return create_error_response('Invalid query type', 'Query must be a dictionary or None', **empty)
+        if entity is not None and (not isinstance(entity, str) or not entity.strip()):
+            return create_error_response('Invalid entity', 'Entity must be a non-empty name or None', **empty)
+        if direction not in ('outgoing', 'incoming', 'both') or (entity is None and direction != 'both'):
+            return create_error_response('Invalid direction', 'Use outgoing/incoming/both; a direction requires entity', **empty)
+        if relationship_type is not None and (not isinstance(relationship_type, str) or not relationship_type.strip()):
+            return create_error_response('Invalid relationship_type', 'Use a non-empty stored type or None', **empty)
+        filters = [query] if query else []
+        if entity is not None:
+            filters.append(self._incident_filter([entity], direction))
+        if relationship_type is not None:
+            filters.append({'type': relationship_type})
+        base = {'$and': filters} if filters else {}
+        try:
+            fingerprint = hashlib.sha256(json_util.dumps(base, sort_keys=True).encode()).hexdigest()
+            page = base
+            if cursor is not None:
+                after = self._decode_relationship_cursor(cursor, fingerprint)
+                page = {'$and': [base, {'_id': {'$gt': after}}]}
+        except (ValueError, TypeError, binascii.Error):
+            return create_error_response('Invalid cursor or filters',
+                                         'Use JSON/BSON-compatible filters and a returned cursor with the same filters', **empty)
         config_error = self._check_configuration()
         if config_error:
             return config_error
-
-        database = self.client[self.AGENT_MEMORY_DB]
-        collection = database['relationships']
-
         try:
-            # Get total count before applying limit
-            total_count = collection.count_documents(query or {})
-
-            # Get relationships with limit
-            cursor = collection.find(query or {}).limit(limit + 1)
-            relationships = list(cursor)
-
-            # Check if there are more results
+            collection = self.client[self.AGENT_MEMORY_DB]['relationships']
+            total_count = collection.count_documents(base)
+            relationships = list(collection.find(page).sort('_id', 1).limit(limit + 1))
             has_next = len(relationships) > limit
+            relationships = relationships[:limit]
+            next_cursor = None
             if has_next:
-                relationships = relationships[:limit]
-
-            # Convert ObjectId to string for entity references
+                token = {'version': 1, 'filter': fingerprint, 'after': str(relationships[-1]['_id'])}
+                next_cursor = base64.urlsafe_b64encode(json.dumps(token).encode()).decode()
             for rel in relationships:
-                if '_id' in rel:
-                    rel['_id'] = str(rel['_id'])
-
-            return create_success_response(
-                relationships=relationships,
-                total_count=total_count,
-                page_info={
-                    'has_next': has_next,
-                    'next_cursor': str(relationships[-1]['_id']) if has_next and relationships else None,
-                },
-            )
+                rel['_id'] = str(rel['_id'])
+            return create_success_response(relationships=relationships, total_count=total_count,
+                                           page_info={'has_next': has_next, 'next_cursor': next_cursor})
         except PyMongoError as e:
-            return create_error_response(
-                'Database error',
-                f'Failed to get relationships: {e!s}',
-                'Check MongoDB connection and try again',
-                relationships=[],
-                total_count=0,
-                page_info={'has_next': False, 'next_cursor': None},
-            )
+            return create_error_response('Database error', f'Failed to get relationships: {e!s}', **empty)
+
+    def get_subgraph(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915 -- keep bounded BFS and its guards together
+        self,
+        name: str,
+        depth: int = 2,
+        direction: str = 'both',
+        relationship_types: list[str] | None = None,
+        max_nodes: int = 50,
+        max_edges: int = 100,
+    ) -> dict[str, Any]:
+        """Bounded BFS followed by an induced-edge query, without per-neighbor reads.
+
+        Direction determines reachability; the final edges include all matching
+        directed edges between selected nodes, not merely the BFS tree. Depth zero
+        returns only the root. Each level reads at most max_edges+1 candidate edges;
+        overflow stops expansion. Entity payloads are loaded only for selected nodes.
+        """
+        empty = {'nodes': [], 'edges': [], 'depth_reached': 0, 'truncated': False,
+                 'requested_depth': depth, 'truncation_reasons': [], 'missing_entities': []}
+        if not isinstance(name, str) or not name.strip():
+            return create_error_response('Invalid name', 'Name must be a non-empty string', **empty)
+        for field, value, low, high in [('depth', depth, 0, 5), ('max_nodes', max_nodes, 1, 200), ('max_edges', max_edges, 1, 1000)]:
+            if type(value) is not int or not low <= value <= high:
+                return create_error_response('Invalid graph bounds', f'{field} must be an integer between {low} and {high}', **empty)
+        if direction not in ('outgoing', 'incoming', 'both'):
+            return create_error_response('Invalid direction', 'Use outgoing, incoming or both', **empty)
+        if relationship_types is not None and (
+            not isinstance(relationship_types, list)
+            or any(not isinstance(kind, str) or not kind.strip() for kind in relationship_types)
+        ):
+            return create_error_response('Invalid relationship_types', 'Use a list of non-empty stored types or None', **empty)
+        config_error = self._check_configuration()
+        if config_error:
+            return config_error
+        try:
+            database = self.client[self.AGENT_MEMORY_DB]
+            entities, relationships = database[self.ENTITY_COLLECTION], database['relationships']
+            root = entities.find_one({'name': name})
+            if root is None:
+                return create_error_response('Entity not found', f"No entity with name '{name}' exists", **empty)
+            nodes, frontier = {name: root}, [name]
+            discovery_edges = {}
+            reasons, missing = set(), set()
+            reached = 0
+            type_filter = {} if relationship_types is None else {'type': {'$in': relationship_types}}
+            for level in range(1, depth + 1):
+                # Exclude edges wholly inside the visited set: they cannot discover nodes.
+                query = {'$and': [self._incident_filter(frontier, direction), type_filter,
+                                  {'$nor': [{'from_entity': {'$in': list(nodes)}, 'to_entity': {'$in': list(nodes)}}]}]}
+                candidates = list(relationships.find(query).sort('_id', 1).limit(max_edges + 1))
+                if len(candidates) > max_edges:
+                    reasons.add('max_edges')
+                    candidates = candidates[:max_edges]
+                names = list(dict.fromkeys(endpoint for edge in candidates
+                                           for endpoint in (edge['from_entity'], edge['to_entity']) if endpoint not in nodes))
+                if not names:
+                    break
+                # Only names are read for unselected neighbors, never their potentially large data.
+                existing = {doc['name'] for doc in entities.find({'name': {'$in': names}}, {'name': 1}).limit(len(names))}
+                missing.update(set(names) - existing)
+                if missing:
+                    reasons.add('missing_entities')
+                selected = [neighbor for neighbor in names if neighbor in existing]
+                node_room, edge_room = max_nodes - len(nodes), max_edges - len(discovery_edges)
+                if len(selected) > node_room:
+                    reasons.add('max_nodes')
+                if len(selected) > edge_room:
+                    reasons.add('max_edges')
+                selected = selected[:min(node_room, edge_room)]
+                documents = {}
+                if selected:
+                    documents = {doc['name']: doc for doc in entities.find({'name': {'$in': selected}}).limit(len(selected))}
+                missing.update(set(selected) - documents.keys())
+                if missing:
+                    reasons.add('missing_entities')
+                frontier = [neighbor for neighbor in selected if neighbor in documents]
+                nodes.update((neighbor, documents[neighbor]) for neighbor in frontier)
+                parents = {}
+                for edge in candidates:
+                    for endpoint in (edge['from_entity'], edge['to_entity']):
+                        if endpoint in frontier:
+                            parents.setdefault(endpoint, edge)
+                discovery_edges.update((parents[neighbor]['_id'], parents[neighbor]) for neighbor in frontier)
+                if frontier:
+                    reached = level
+                if not frontier or reasons.intersection({'max_nodes', 'max_edges'}):
+                    break
+            # Include cross/back/boundary edges, not only the discovery edges.
+            edges = []
+            if depth:
+                query = {'from_entity': {'$in': list(nodes)}, 'to_entity': {'$in': list(nodes)},
+                         '_id': {'$nin': list(discovery_edges)}, **type_filter}
+                room = max_edges - len(discovery_edges)
+                extra_edges = list(relationships.find(query).sort('_id', 1).limit(room + 1))
+                if len(extra_edges) > room:
+                    reasons.add('max_edges')
+                # Preserve a real path to every returned node before spending budget on cross edges.
+                edges = sorted([*discovery_edges.values(), *extra_edges[:room]], key=lambda edge: edge['_id'])
+                for edge in edges:
+                    edge['_id'] = str(edge['_id'])
+            return create_success_response(nodes=list(nodes.values()), edges=edges, depth_reached=reached,
+                                           requested_depth=depth, truncated=bool(reasons),
+                                           truncation_reasons=sorted(reasons), missing_entities=sorted(missing))
+        except PyMongoError as e:
+            return create_error_response('Database error', f'Failed to get subgraph: {e!s}', **empty)
 
     def delete_relationship(
         self,

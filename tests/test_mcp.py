@@ -13,7 +13,7 @@ from mongo_memory import __version__
 
 
 @pytest.mark.parametrize('handshake', ['initialize', 'discover'])
-def test_stdio_tools(mongo_connector, handshake):
+def test_stdio_tools(mongo_connector, handshake):  # noqa: PLR0915 -- one real protocol round trip
     async def run():
         parameters = StdioServerParameters(
             command=sys.executable,
@@ -26,7 +26,7 @@ def test_stdio_tools(mongo_connector, handshake):
             assert session.server_info.version == __version__
             assert 'MongoDB Memory Database' in session.instructions
             tools = await session.list_tools()
-            assert len(tools.tools) == 10
+            assert len(tools.tools) == 11
             assert all(tool.input_schema['type'] == 'object' for tool in tools.tools)
             created = await session.call_tool('create_entities', {'entities': [{'name': 'stdio_entity'}]})
             assert not created.is_error
@@ -55,6 +55,16 @@ def test_stdio_tools(mongo_connector, handshake):
             assert matches.structured_content['entities'][0]['name'] == 'stdio_entity'
             relationships = await session.call_tool('get_relationships', {'limit': 10})
             assert relationships.structured_content['total_count'] == 1
+            filtered = await session.call_tool('get_relationships', {
+                'entity': 'stdio_entity', 'direction': 'both', 'relationship_type': 'knows',
+            })
+            assert filtered.structured_content['total_count'] == 1
+            graph = await session.call_tool('get_subgraph', {'name': 'stdio_entity', 'depth': 1})
+            assert not graph.is_error
+            assert graph.structured_content['nodes'][0]['name'] == 'stdio_entity'
+            assert '$oid' in graph.structured_content['nodes'][0]['_id']
+            assert len(graph.structured_content['edges']) == 1
+            assert graph.structured_content['truncated'] is False
             removed = await session.call_tool('delete_relationship', {
                 'from_entity': 'stdio_entity', 'to_entity': 'stdio_entity', 'relationship_type': 'knows:key=a=b',
             })

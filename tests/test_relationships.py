@@ -238,3 +238,5 @@ def test_relationship_indexes(mongo_connector):
     assert 'from_name_1' not in indexes
     assert 'to_name_1' not in indexes
     assert indexes['from_entity_1_to_entity_1_type_1']['unique'] is True
+    assert indexes['from_entity_1__id_1']['key'] == [('from_entity', 1), ('_id', 1)]
+    assert indexes['to_entity_1__id_1']['key'] == [('to_entity', 1), ('_id', 1)]
