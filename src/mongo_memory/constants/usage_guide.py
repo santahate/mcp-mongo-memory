@@ -247,13 +247,19 @@ result = memory.create_relationship(
     "user1", "company1", "works_at:position=developer"
 )
 
-# MCP accepts only limit (1..100), not a query or cursor.
-result = memory.get_relationships(limit=100)
-relations = result.get("relationships", [])
-user1_relations = [
-    rel for rel in relations
-    if "user1" in (rel["from_entity"], rel["to_entity"])
-]
+# Filter on the server: both incoming and outgoing edges of this exact name.
+result = memory.get_relationships(entity="user1", direction="both", limit=50)
+if not result.get("success"):
+    raise RuntimeError(result.get("message", "Relationship read failed"))
+user1_relations = result.get("relationships", [])
+# Continue with the same filters; reducing limit is NOT pagination.
+cursor = result.get("page_info", {}).get("next_cursor")
+while cursor is not None:
+    result = memory.get_relationships(entity="user1", direction="both", limit=50, cursor=cursor)
+    if not result.get("success"):
+        raise RuntimeError(result.get("message", "Relationship read failed"))
+    user1_relations.extend(result.get("relationships", []))
+    cursor = result.get("page_info", {}).get("next_cursor")
 
 # Use the same type and properties to remove this edge.
 result = memory.delete_relationship(
@@ -261,9 +267,37 @@ result = memory.delete_relationship(
 )
 ```
 
-Filtering this bounded list is not a complete graph traversal. If `total_count`
-is greater than the returned list length, the list is incomplete. Do not claim
-that all incident edges have been found. There is no supported cursor argument.
+`get_relationships(limit=10)` still works, globally. Use `entity` with `direction`
+`outgoing`, `incoming`, or `both` (default); a non-default direction requires an
+entity. `relationship_type` filters the stored type, not `type:key=value` syntax.
+Pages are sorted by `_id` ascending. An opaque cursor belongs to the same filters;
+page size may change. `total_count` counts all matching edges before the cursor,
+not remaining edges. A missing endpoint may still have dangling edges to inspect.
+Concurrent writes are not a snapshot: pagination is not a transactional cleanup.
+
+### Related context
+
+For a task such as "what is known about OrderService, its dependencies, decisions
+and constraints?", use `get_subgraph(name="OrderService", depth=2)` rather than
+issuing a request for every neighbor. Names must match stored entity names.
+Only explicit relationship documents are traversed: ordinary references inside
+`data` are not edges, and source-code dependencies are not inferred.
+
+It returns `nodes`, `edges`, `depth_reached`, `requested_depth`, `truncated`,
+`truncation_reasons` and `missing_entities`. BFS follows `direction` at every hop;
+returned edges retain their actual direction. `relationship_types=None` allows
+all stored types; `[]` allows none. Depth is 0..5; zero returns only the root.
+Limits: `max_nodes=50` (1..200, including root), `max_edges=100` (1..1000).
+
+Discovery paths are retained first, then matching cross/back edges between
+selected nodes while budget allows. At most `max_edges+1` candidate edges are
+read per level; overflow stops expansion. Large unselected entity payloads are
+not loaded. Selection is deterministic on an unchanged graph, not relevance-ranked.
+`depth_reached` is the farthest included hop. `truncated=false` means complete only
+within the requested depth, direction and types, NOT the whole connected graph.
+Exact equality with a limit does not by itself imply truncation. Missing endpoints
+are reported, never fabricated, and make the result incomplete. Concurrent writes
+are not a snapshot. Use paginated `get_relationships` when all direct edges matter.
 
 ### Delete Entity
 
@@ -271,8 +305,8 @@ that all incident edges have been found. There is no supported cursor argument.
 outgoing relationships. Remaining edges reference a missing endpoint, and
 `delete_relationship` rejects missing endpoints. For clean removal, delete
 incident relationships **before** deleting their endpoint entities, and verify
-the results. A bounded relationship listing cannot prove complete cleanup when
-some relationships were not returned.
+the results. Exhaust the filtered relationship pages, not only the first page or
+a truncated subgraph. This is not atomic: concurrent writers can add new edges.
 
 ```python
 # Only after relevant relationships have been removed and checked:
@@ -348,31 +382,10 @@ def process_entities(entity_type: str):
         # Process each entity
         pass
 
-# Get bounded context (not a complete graph traversal)
+# Preserve the completeness metadata; do not silently discard truncated.
 def get_bounded_context(entity_name: str) -> dict:
-    # Get entity
-    entity = memory.get_entity(entity_name)
-
-    # MCP exposes only a bounded relationship listing, not a query or cursor.
-    # This example may be incomplete when there are more than 100 relationships.
-    result = memory.get_relationships(limit=100)
-    relations = [
-        rel for rel in result.get("relationships", [])
-        if entity_name in (rel["from_entity"], rel["to_entity"])
-    ]
-
-    # Get related entities
-    related = []
-    for rel in relations:
-        if rel["from_entity"] == entity_name:
-            related.append(memory.get_entity(rel["to_entity"]))
-        else:
-            related.append(memory.get_entity(rel["from_entity"]))
-
-    return {
-        "entity": entity,
-        "relationships": relations,
-        "related_entities": related
-    }
+    return memory.get_subgraph(
+        name=entity_name, depth=2, direction="both", max_nodes=50, max_edges=100
+    )
 ```
 """

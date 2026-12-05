@@ -22,6 +22,7 @@ def test_configuration_errors(monkeypatch, uri):
             ('get_memory_structure', ()),
             ('create_relationship', ('a', 'b', 'knows')),
             ('get_relationships', ()),
+            ('get_subgraph', ('test',)),
             ('delete_relationship', ('a', 'b', 'knows')),
         ]:
             result = getattr(connector, operation)(*arguments)
@@ -44,6 +45,7 @@ def test_database_errors_not_reported_as_missing_entities(mongo_connector, monke
     monkeypatch.setattr('pymongo.collection.Collection.find_one', fail)
     for operation, arguments in [
         ('get_entity', ('test',)),
+        ('get_subgraph', ('test',)),
         ('get_memory_structure', ()),
         ('create_relationship', ('a', 'b', 'knows')),
         ('delete_relationship', ('a', 'b', 'knows')),

@@ -159,52 +159,56 @@ def create_relationship(
     return db.create_relationship(from_entity, to_entity, relationship_type)
 
 @mcp.tool()
-def get_relationships(limit: int = 10) -> dict[str, Any]:
-    """Get relationships from the database.
+def get_relationships(
+    limit: int = 10,
+    entity: str | None = None,
+    direction: str = 'both',
+    relationship_type: str | None = None,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Find direct relationships, optionally around one entity, with real pagination.
 
-    💡 HINT: If this is your first memory operation in this session,
-    consider calling get_usage_guide() first for best practices.
-
-    IMPORTANT: This tool is designed to return all relationships up to the specified limit.
-    If you need to filter relationships, process the results in your code.
-
-    Example:
-        # Get all relationships (up to limit)
-        result = get_relationships(limit=5)
-
-        # Filter in your code if needed
-        imports = [r for r in result["relationships"] if r["type"] == "imports"]
-
-    Args:
-        limit (int): Maximum number of relationships to return. Must be between 1 and 100.
-            Defaults to 10.
-
-    Returns:
-        Mapping[str, object]: Dictionary containing:
-            - relationships: List of relationship objects
-            - total_count: Total number of relationships
-            - page_info: Pagination information
-
-    Example:
-            {
-                "relationships": [
-                    {
-                        "_id": "relationship_id",
-                        "from_entity": "source_entity",
-                        "to_entity": "target_entity",
-                        "type": "relationship_type",
-                        "properties": {"key": "value"},
-                        "created_at": "timestamp"
-                    }
-                ],
-                "total_count": 42,
-                "page_info": {
-                    "has_next": true,
-                    "next_cursor": "cursor_token"
-                }
-            }
+    entity: exact endpoint name; None lists the whole graph. direction is outgoing,
+    incoming or both (default); a non-default direction requires entity.
+    relationship_type filters the stored type, without :key=value properties.
+    limit is 1..100, default 10. Results are ordered by immutable _id ascending.
+    Pass page_info.next_cursor with the SAME filters to get the next page, not by
+    reducing limit. Page size may change. total_count counts all matching edges,
+    not only those after the cursor. has_next=false exhausts this filtered listing.
+    Concurrent writes are not a snapshot. Missing entities may still have dangling
+    relationships, so this read does not require the endpoint to exist.
     """
-    return to_json_safe(db.get_relationships(None, limit))
+    return to_json_safe(db.get_relationships(limit=limit, entity=entity, direction=direction,
+                                            relationship_type=relationship_type, cursor=cursor))
+
+@mcp.tool()
+def get_subgraph(  # noqa: PLR0913 -- public MCP contract
+    name: str,
+    depth: int = 2,
+    direction: str = 'both',
+    relationship_types: list[str] | None = None,
+    max_nodes: int = 50,
+    max_edges: int = 100,
+) -> dict[str, Any]:
+    """Get bounded related context: real nodes and edges around one exact entity name.
+
+    BFS follows direction (outgoing/incoming/both) at EACH hop; returned edges keep
+    their stored direction. Reserves discovery paths, then includes matching
+    cross/back edges between selected nodes while budget allows, not just a BFS tree.
+    Only explicit relationship documents are traversed, not references in data.
+    relationship_types filters stored types; None means
+    all, [] means none. depth is 0..5 (default 2); zero returns only the root.
+    max_nodes is 1..200 including root (default 50); max_edges is 1..1000 (default 100).
+    Each level reads at most max_edges+1 candidate edges and stops on overflow;
+    budgets are not a promise to select the most relevant neighbors.
+    Returns nodes, edges, depth_reached (farthest included hop), requested_depth,
+    truncated, truncation_reasons and missing_entities. Missing root is an error.
+    Dangling edges do not fabricate nodes: missing endpoints are reported and make
+    the result incomplete. truncated=false means complete WITHIN the requested
+    depth/types/direction, NOT the whole graph. Concurrent writes are not a snapshot.
+    For all direct edges or explicit page continuation, use get_relationships.
+    """
+    return to_json_safe(db.get_subgraph(name, depth, direction, relationship_types, max_nodes, max_edges))
 
 @mcp.tool()
 def delete_relationship(from_entity: str, to_entity: str, relationship_type: str) -> dict[str, Any]:

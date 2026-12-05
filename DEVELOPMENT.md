@@ -90,7 +90,7 @@ stdio transport are unchanged; synchronous handlers run in SDK worker threads,
 which the shared PyMongo client supports.
 
 Client tests use v2's snake_case fields (`is_error`, `structured_content`,
-`input_schema`, etc.) and exercise all ten tools through both the legacy
+`input_schema`, etc.) and exercise all eleven tools through both the legacy
 `initialize` handshake and the modern `discover` handshake. BSON serialization
 is handled before SDK output validation. No v1 import fallback or dependency
 on the separate third-party `fastmcp` package is introduced.
@@ -133,13 +133,35 @@ Reference: [official v1→v2 migration guide](https://py.sdk.modelcontextprotoco
   e.g. `{"$oid": "..."}` and `{"$date": "..."}`. The connector itself returns
   native MongoDB values to Python callers.
 
-## Deliberately deferred
+## Graph reads
 
-No new tools, cursor pagination, relationship-query parameters or transaction
-requirements are introduced. `get_relationships` still exposes only `limit`
-(1–100) over MCP. Its existing `page_info` is informational: there is no accepted
-cursor argument, so callers cannot request the next page. The connector's
-existing Python query argument remains available.
+`get_relationships` keeps the existing `limit=10` default (1–100) and Python
+`query, limit` positional arguments. MCP additionally exposes `entity`, `direction`
+(outgoing/incoming/both), `relationship_type` and `cursor`. Filtering precedes
+pagination; `total_count` counts all matching edges before the cursor. `_id ASC`
+keyset pagination works even if the anchor edge was deleted. The bounded opaque
+cursor is versioned and bound to the filters, not page size; it is not an auth token.
+Existing server-created edge IDs are MongoDB ObjectIds. Pagination is not a snapshot.
+Endpoint/_id compound indexes avoid blocking sorts for directional pages; a local
+MongoDB 7 explain comparison confirmed IXSCAN / SORT_MERGE instead of SORT.
+
+`get_subgraph` performs bounded BFS (depth 0–5, nodes 1–200, edges 1–1000). Each
+level uses one bounded relationship query and batched entity reads: names only
+for candidates, full documents only for admitted nodes. A visited set prevents
+cycles. Discovery edges reserve a path to each returned node; the final bounded
+query adds matching induced cross/back edges, including edges between boundary
+nodes. Direction affects reachability, not the stored orientation of returned
+edges. Type filters apply to traversal and final edges; [] selects none.
+
+At most max_edges+1 discovery candidates are read per level; overflow stops
+expansion. Budgets bound materialized candidate documents and Python work, not
+MongoDB keys examined or bytes per document; selection is not ranked.
+`depth_reached` is the farthest admitted hop. `truncated=false` promises completeness
+only inside the requested scope. Reasons are max_nodes, max_edges, missing_entities;
+missing endpoints are reported and never fabricated. Depth zero returns root only.
+Concurrent reads/writes are not a snapshot, and no transaction requirement is added.
+
+## Deliberately deferred
 
 Entity deletion/renaming does not cascade to relationships. Delete incident
 edges first while both endpoints exist; `delete_relationship` rejects missing

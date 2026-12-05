@@ -4,7 +4,7 @@ import ast
 from copy import deepcopy
 import re
 from textwrap import dedent
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -47,30 +47,29 @@ def test_relationship_example_uses_relationship_tools():
     section = user_guide.split('### Relationships\n', 1)[1].split('### Delete Entity', 1)[0]
     block = re.search(r'```python\n(.*?)```', section, re.DOTALL).group(1)
     memory = MagicMock()
-    memory.get_relationships.return_value = {'relationships': [
-        {'from_entity': 'user1', 'to_entity': 'company1'},
-        {'from_entity': 'other', 'to_entity': 'company2'},
-    ]}
+    rows = [{'from_entity': 'user1', 'to_entity': 'company1'}, {'from_entity': 'company2', 'to_entity': 'user1'}]
+    memory.get_relationships.side_effect = [
+        {'success': True, 'relationships': rows[:1], 'page_info': {'next_cursor': 'next'}},
+        {'success': True, 'relationships': rows[1:], 'page_info': {'next_cursor': None}},
+    ]
     namespace = {'memory': memory}
     exec(compile(dedent(block), '<usage_guide_relationships>', 'exec'), namespace)  # noqa: S102
     memory.create_relationship.assert_called_once_with('user1', 'company1', 'works_at:position=developer')
     memory.delete_relationship.assert_called_once_with('user1', 'company1', 'works_at:position=developer')
-    memory.get_relationships.assert_called_once_with(limit=100)
+    assert memory.get_relationships.call_args_list == [
+        call(entity='user1', direction='both', limit=50),
+        call(entity='user1', direction='both', limit=50, cursor='next'),
+    ]
     memory.find_entities.assert_not_called()
-    assert namespace['user1_relations'] == [{'from_entity': 'user1', 'to_entity': 'company1'}]
+    assert namespace['user1_relations'] == rows
 
 
-def test_bounded_context_reads_real_relationships(examples):
+def test_bounded_context_preserves_subgraph_metadata(examples):
     memory = examples['memory']
-    memory.get_entity.side_effect = lambda name: {'name': name}
-    memory.get_relationships.return_value = {'relationships': [
-        {'from_entity': 'a', 'to_entity': 'b'},
-        {'from_entity': 'c', 'to_entity': 'a'},
-        {'from_entity': 'c', 'to_entity': 'd'},
-    ]}
+    memory.get_subgraph.return_value = {'nodes': [{'name': 'a'}], 'edges': [], 'depth_reached': 0,
+                                      'truncated': True, 'truncation_reasons': ['max_nodes']}
     result = examples['get_bounded_context']('a')
-    memory.get_relationships.assert_called_once_with(limit=100)
+    memory.get_subgraph.assert_called_once_with(name='a', depth=2, direction='both', max_nodes=50, max_edges=100)
     memory.find_entities.assert_not_called()
-    assert result['entity'] == {'name': 'a'}
-    assert result['related_entities'] == [{'name': 'b'}, {'name': 'c'}]
-    assert len(result['relationships']) == 2
+    memory.get_entity.assert_not_called()
+    assert result is memory.get_subgraph.return_value
